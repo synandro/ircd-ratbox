@@ -161,7 +161,7 @@ send_answer(void *vptr, struct DNSReply *reply)
 					break;
 				}
 
-				if(strlen(reply->h_name) < 63)
+				if(strlen(reply->h_name) < sizeof(response))
 				{
 					strcpy(response, reply->h_name);
 					result = 1;
