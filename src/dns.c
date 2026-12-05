@@ -95,9 +95,10 @@ allocate_dns_request(DNSCB *cb, void *data)
 	struct dnsreq *req;
 	static uint32_t id = 0;
 
-	id++;
-	if(id == 0)
+	do
+	{
 		id++;
+	} while(id == 0 || get_request_from_id(id) != NULL);
 	
 	req = rb_malloc(sizeof(struct dnsreq));
 	req->id = id;
