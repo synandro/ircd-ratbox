@@ -131,6 +131,8 @@ rb_helper_start(const char *name, const char *fullpath, rb_helper_cb * read_cb,
 	snprintf(buf, sizeof(buf), "%s helper - write", name);
 	if(rb_pipe(&out_f[0], &out_f[1], buf) < 0)
 	{
+		rb_close(in_f[0]);
+		rb_close(in_f[1]);
 		rb_free(helper);
 		return NULL;
 	}
