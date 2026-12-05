@@ -713,6 +713,10 @@ irc_ns_name_pton(const char *src, unsigned char *dst, size_t dstsiz)
   while ((c = *src++) != 0) {
     if (escaped) {
       if (c == '[') { /* start a bit string label */
+	if (bp != label + 1 || bp >= eom) {
+	  errno = EINVAL;
+	  return(-1);
+	}
 	if ((cp = strchr(src, ']')) == NULL) {
 	  errno = EINVAL; /* ??? */
 	  return(-1);
@@ -787,6 +791,10 @@ irc_ns_name_pton(const char *src, unsigned char *dst, size_t dstsiz)
 	return (1);
       }
       if (c == 0 || *src == '.') {
+	errno = EMSGSIZE;
+	return (-1);
+      }
+      if (bp >= eom) {
 	errno = EMSGSIZE;
 	return (-1);
       }
@@ -956,7 +964,8 @@ irc_encode_bitsring(const char **bp, const char *end, unsigned char **labelp,
   char *tp, c;
   const char *beg_blen;
   char *end_blen = NULL;
-  int value = 0, count = 0, tbcount = 0, blen = 0;
+  unsigned char value = 0;
+  int count = 0, tbcount = 0, blen = 0;
 
   beg_blen = end_blen = NULL;
 
@@ -970,21 +979,24 @@ irc_encode_bitsring(const char **bp, const char *end, unsigned char **labelp,
   if (!isxdigit((*cp) & 0xff)) /* reject '\[x/BLEN]' */
     return(EINVAL);
 
-  for (tp = (char*)(dst + 1); cp < end && tp < eom; cp++) {
+  for (tp = (char *)(*dst + 1); cp < end && tp < eom; cp++) {
     switch((c = *cp)) {
     case ']': /* end of the bitstring */
       if (afterslash) {
 	if (beg_blen == NULL)
 	  return(EINVAL);
-	blen = (int)strtol(beg_blen, &end_blen, 10);
-	if (*end_blen != ']')
+	long bits = strtol(beg_blen, &end_blen, 10);
+	if (*end_blen != ']' || bits < 1 || bits > 256)
 	  return(EINVAL);
+	blen = (int)bits;
       }
       if (count)
 	*tp++ = ((value << 4) & 0xff);
       cp++; /* skip ']' */
       goto done;
     case '/':
+      if (afterslash)
+	return(EINVAL);
       afterslash = 1;
       break;
     default:
