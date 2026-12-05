@@ -659,7 +659,8 @@ static int
 irc_decode_bitstring(const char **cpp, char *dn, const char *eom)
 {
 	const char *cp = *cpp;
-	char *beg = dn, tc;
+	char *beg = dn;
+	unsigned char tc;
 	int b, blen, plen;
 
 	if ((blen = (*cp & 0xff)) == 0)
