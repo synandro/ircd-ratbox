@@ -851,6 +851,10 @@ res_read_single_reply(rb_fde_t *F, void *data)
 	if(!check_question(request, header, (char *)buf, ((char *)buf) + rc))
 		return 1;
 
+	/* A partial answer cannot complete this lookup. */
+	if(header->tc)
+		return 1;
+
 	if((header->rcode != NO_ERRORS) || (header->ancount == 0))
 	{
 		/*
