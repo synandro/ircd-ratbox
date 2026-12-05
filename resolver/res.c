@@ -412,15 +412,17 @@ send_res_msg(void *msg, int len, struct reslist *request)
 			F = request->ipv4_F;
 		}
 #ifdef RB_IPV6
-		else
+		else if(GET_SS_FAMILY(&irc_nsaddr_list[i]) == AF_INET6)
 		{
-			if(GET_SS_FAMILY(&irc_nsaddr_list[i]) == AF_INET6)
+			if(request->ipv6_F == NULL)
 			{
 				request->ipv6_F = random_socket(AF_INET6);
 			}
 			F = request->ipv6_F;
 		}
 #endif
+		else
+			continue;
 		if(F == NULL)
 			continue;
 		if(sendto(rb_get_fd(F), msg, len, 0,
