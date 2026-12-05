@@ -329,7 +329,7 @@ parse_dns_reply(rb_helper * helper)
 	char *parv[MAXPARA + 1];
 	while((len = rb_helper_read(helper, dnsBuf, sizeof(dnsBuf))) > 0)
 	{
-		parc = rb_string_to_array(dnsBuf, parv, MAXPARA+1); 
+		parc = rb_string_to_array(dnsBuf, parv, MAXPARA);
 		
 		if(parc == 0)
 		{
