@@ -672,7 +672,10 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 		if((n = irc_dn_skipname(current, (unsigned char *)eob)) < 0)
 			return 0;
 
-		current += (size_t)n + QFIXEDSZ;
+		current += n;
+		if(eob - (char *)current < QFIXEDSZ)
+			return 0;
+		current += QFIXEDSZ;
 	}
 
 	/*
@@ -700,16 +703,9 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 			return (0);
 		}
 
-		hostbuf[RESOLVER_HOSTLEN] = '\0';
-
-		/* With Address arithmetic you have to be very anal
-		 * this code was not working on alpha due to that
-		 * (spotted by rodder/jailbird/dianora)
-		 */
-		current += (size_t)n;
-
-		if(!(((char *)current + ANSWER_FIXED_SIZE) < eob))
-			break;
+		current += n;
+		if((size_t)(eob - (char *)current) < ANSWER_FIXED_SIZE)
+			return 0;
 
 		type = irc_ns_get16(current);
 		current += TYPE_SIZE;
@@ -726,14 +722,15 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 		if(rd_length > (size_t)(eob - (char *)current))
 			return (0);
 
-		/*
-		 * Wait to set request->type until we verify this structure
-		 */
+		if(query_class != C_IN || type != request->type)
+		{
+			current += rd_length;
+			continue;
+		}
+
 		switch (type)
 		{
 		case T_A:
-			if(request->type != T_A)
-				return (0);
 
 			/*
 			 * check for invalid rd_length or too many addresses
@@ -747,8 +744,6 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 			return (1);
 #ifdef RB_IPV6
 		case T_AAAA:
-			if(request->type != T_AAAA)
-				return (0);
 			if(rd_length != sizeof(struct in6_addr))
 				return (0);
 			SET_SS_LEN(&request->addr, sizeof(struct sockaddr_in6));
@@ -758,34 +753,19 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 			return (1);
 #endif
 		case T_PTR:
-			if(request->type != T_PTR)
-				return (0);
 			n = irc_dn_expand((unsigned char *)buf, (unsigned char *)eob, current,
 					  hostbuf, sizeof(hostbuf));
-			if(n < 0)
-				return (0);	/* broken message */
-			else if(n == 0)
-				return (0);	/* no more answers left */
+			if(n <= 0 || n != rd_length || !hostbuf[0] || strlen(hostbuf) > RESOLVER_HOSTLEN)
+				return 0;
 
 			rb_strlcpy(request->name, hostbuf, RESOLVER_HOSTLEN + 1);
 
 			return (1);
-		case T_CNAME:
-			/* real answer will follow */
-			current += rd_length;
-			break;
-
-		default:
-			/* XXX I'd rather just throw away the entire bogus thing
-			 * but its possible its just a broken nameserver with still
-			 * valid answers. But lets do some rudimentary logging for now...
-			 */
-//			ilog(L_MAIN, "irc_res.c bogus type %d", type);
-			break;
 		}
+		current += rd_length;
 	}
 
-	return (1);
+	return 0;
 }
 
 /*
