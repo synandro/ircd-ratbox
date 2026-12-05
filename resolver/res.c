@@ -635,7 +635,7 @@ check_question(struct reslist *request, HEADER * header, char *buf, char *eob)
 	int n;			/* temp count */
 
 	current = (unsigned char *)buf + sizeof(HEADER);
-	if(header->qdcount != 1)
+	if(!header->qr || header->opcode != QUERY || header->qdcount != 1)
 		return 0;
 	n = irc_dn_expand((unsigned char *)buf, (unsigned char *)eob, current, hostbuf,
 			  sizeof(hostbuf));
@@ -643,7 +643,10 @@ check_question(struct reslist *request, HEADER * header, char *buf, char *eob)
 		return 0;
 	if(strcasecmp(hostbuf, request->queryname))
 		return 0;
-	return 1;
+	current += n;
+	if(eob - (char *)current < QFIXEDSZ)
+		return 0;
+	return irc_ns_get16(current) == request->type && irc_ns_get16(current + TYPE_SIZE) == C_IN;
 }
 
 /*
