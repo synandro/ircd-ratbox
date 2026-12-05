@@ -325,11 +325,11 @@ irc_ns_name_unpack(const unsigned char *msg, const unsigned char *eom,
 		case 0:
 		case NS_TYPE_ELT:
 			/* Limit checks. */
-			if ((l = labellen(srcp - 1)) < 0) {
+			if (srcp == eom || (l = labellen(srcp - 1)) < 0) {
 				errno = EMSGSIZE;
 				return(-1);
 			}
-			if (dstp + l + 1 >= dstlim || srcp + l >= eom) {
+			if (dstlim - dstp <= l + 1 || eom - srcp <= l) {
 				errno = EMSGSIZE;
 				return (-1);
 			}
@@ -347,11 +347,12 @@ irc_ns_name_unpack(const unsigned char *msg, const unsigned char *eom,
 			}
 			if (len < 0)
 				len = srcp - src + 1;
-			srcp = msg + (((n & 0x3f) << 8) | (*srcp & 0xff));
-			if (srcp < msg || srcp >= eom) {  /* Out of range. */
+			int offset = ((n & 0x3f) << 8) | *srcp;
+			if (offset >= eom - msg) {  /* Out of range. */
 				errno = EMSGSIZE;
 				return (-1);
 			}
+			srcp = msg + offset;
 			checked += 2;
 			/*
 			 * Check for loops in the compressed name;
@@ -517,42 +518,31 @@ irc_ns_name_skip(const unsigned char **ptrptr, const unsigned char *eom)
 
   cp = *ptrptr;
 
-  while (cp < eom && (n = *cp++) != 0)
-  {
-    /* Check for indirection. */
-    switch (n & NS_CMPRSFLGS)
-    {
-      case 0: /* normal case, n == len */
-	cp += n;
-	continue;
-      case NS_TYPE_ELT: /* EDNS0 extended label */
-	if ((l = labellen(cp - 1)) < 0)
-	{
-	  errno = EMSGSIZE; /* XXX */
-	  return(-1);
-	}
-
-	cp += l;
-	continue;
-      case NS_CMPRSFLGS: /* indirection */
-	cp++;
-	break;
-      default: /* illegal type */
-	errno = EMSGSIZE;
-	return(-1);
+  for (;;) {
+    if (cp >= eom)
+      goto truncated;
+    n = *cp++;
+    if (n == 0)
+      break;
+    if ((n & NS_CMPRSFLGS) == NS_CMPRSFLGS) {
+      if (cp == eom)
+        goto truncated;
+      cp++;
+      break;
     }
-
-    break;
-  }
-
-  if (cp > eom)
-  {
-    errno = EMSGSIZE;
-    return (-1);
+    if ((n & NS_CMPRSFLGS) != 0 && (n & NS_CMPRSFLGS) != NS_TYPE_ELT)
+      goto truncated;
+    if (cp == eom || (l = labellen(cp - 1)) < 0 || l >= eom - cp)
+      goto truncated;
+    cp += l;
   }
 
   *ptrptr = cp;
   return(0);
+
+truncated:
+  errno = EMSGSIZE;
+  return(-1);
 }
 
 unsigned int
@@ -659,7 +649,8 @@ static int
 irc_decode_bitstring(const char **cpp, char *dn, const char *eom)
 {
 	const char *cp = *cpp;
-	char *beg = dn, tc;
+	char *beg = dn;
+	unsigned char tc;
 	int b, blen, plen;
 
 	if ((blen = (*cp & 0xff)) == 0)
@@ -713,6 +704,10 @@ irc_ns_name_pton(const char *src, unsigned char *dst, size_t dstsiz)
   while ((c = *src++) != 0) {
     if (escaped) {
       if (c == '[') { /* start a bit string label */
+	if (bp != label + 1 || bp >= eom) {
+	  errno = EINVAL;
+	  return(-1);
+	}
 	if ((cp = strchr(src, ']')) == NULL) {
 	  errno = EINVAL; /* ??? */
 	  return(-1);
@@ -787,6 +782,10 @@ irc_ns_name_pton(const char *src, unsigned char *dst, size_t dstsiz)
 	return (1);
       }
       if (c == 0 || *src == '.') {
+	errno = EMSGSIZE;
+	return (-1);
+      }
+      if (bp >= eom) {
 	errno = EMSGSIZE;
 	return (-1);
       }
@@ -956,7 +955,8 @@ irc_encode_bitsring(const char **bp, const char *end, unsigned char **labelp,
   char *tp, c;
   const char *beg_blen;
   char *end_blen = NULL;
-  int value = 0, count = 0, tbcount = 0, blen = 0;
+  unsigned char value = 0;
+  int count = 0, tbcount = 0, blen = 0;
 
   beg_blen = end_blen = NULL;
 
@@ -970,21 +970,24 @@ irc_encode_bitsring(const char **bp, const char *end, unsigned char **labelp,
   if (!isxdigit((*cp) & 0xff)) /* reject '\[x/BLEN]' */
     return(EINVAL);
 
-  for (tp = (char*)(dst + 1); cp < end && tp < eom; cp++) {
+  for (tp = (char *)(*dst + 1); cp < end && tp < eom; cp++) {
     switch((c = *cp)) {
     case ']': /* end of the bitstring */
       if (afterslash) {
 	if (beg_blen == NULL)
 	  return(EINVAL);
-	blen = (int)strtol(beg_blen, &end_blen, 10);
-	if (*end_blen != ']')
+	long bits = strtol(beg_blen, &end_blen, 10);
+	if (*end_blen != ']' || bits < 1 || bits > 256)
 	  return(EINVAL);
+	blen = (int)bits;
       }
       if (count)
 	*tp++ = ((value << 4) & 0xff);
       cp++; /* skip ']' */
       goto done;
     case '/':
+      if (afterslash)
+	return(EINVAL);
       afterslash = 1;
       break;
     default:

@@ -227,7 +227,7 @@ auth_dns_callback(const char *res, int status, int aftype, void *data)
 	ClearDNS(auth);
 	auth->dns_query = 0;
 
-	if(status == 1 && strlen(res) < HOSTLEN)
+	if(status == 1 && strlen(res) <= HOSTLEN)
 	{
 		rb_strlcpy(auth->client->host, res, sizeof(auth->client->host));
 		sendheader(auth->client, REPORT_FIN_DNS);

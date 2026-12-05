@@ -46,6 +46,8 @@ static rb_helper *dns_helper;
 struct dnsreq
 {
 	rb_dlink_node node;
+	rb_dlink_node failed_node;
+	rb_dlink_list *failed_list;
 	DNSCB *callback;
 	void *data;
 	uint32_t id;
@@ -93,9 +95,10 @@ allocate_dns_request(DNSCB *cb, void *data)
 	struct dnsreq *req;
 	static uint32_t id = 0;
 
-	id++;
-	if(id == 0)
+	do
+	{
 		id++;
+	} while(id == 0 || get_request_from_id(id) != NULL);
 	
 	req = rb_malloc(sizeof(struct dnsreq));
 	req->id = id;
@@ -114,43 +117,39 @@ check_resolver(void)
 		restart_resolver();
 }
 
+static rb_dlink_list *failed_queries;
+
 static void
 do_failed_resolver(void *data)
 {
-	uint32_t xid = *(uint32_t *)data;
-	struct dnsreq *req;
-	DNSCB *cb;
-	void *cbdata;
-	uint32_t hashv;
+	rb_dlink_list *list = data;
+	failed_queries = NULL;
+	while(list->head != NULL)
+	{
+		struct dnsreq *req = list->head->data;
+		DNSCB *cb = req->callback;
+		void *cbdata = req->data;
 
-	rb_free(data);
-
-	req = get_request_from_id(xid);
-	if(req == NULL)
-		return;
-
-	cb = req->callback;
-	cbdata = req->data;
-	hashv = req->hashv;
-
-	rb_dlinkDelete(&req->node, &query_hash[hashv]);
-	rb_free(req);
-
-	if(cb != NULL)
-		cb("FAILED", 0, 0, cbdata);
+		cancel_lookup(req->id);
+		if(cb != NULL)
+			cb("FAILED", 0, 0, cbdata);
+	}
+	rb_free(list);
 }
 
 static void
-failed_resolver(uint32_t xid)
+failed_resolver(struct dnsreq *req)
 {
-	uint32_t *id;
-
-	if(get_request_from_id(xid) == NULL)
+	if(req->failed_list != NULL)
 		return;
 
-	id = rb_malloc(sizeof(*id));
-	*id = xid;
-	rb_event_addonce("do_failed_resolver", do_failed_resolver, id, 0);
+	if(failed_queries == NULL)
+	{
+		failed_queries = rb_malloc(sizeof(*failed_queries));
+		rb_event_addonce("do_failed_resolver", do_failed_resolver, failed_queries, 0);
+	}
+	req->failed_list = failed_queries;
+	rb_dlinkAddTail(req, &req->failed_node, failed_queries);
 }
 
 void
@@ -160,6 +159,8 @@ cancel_lookup(uint32_t xid)
 	req = get_request_from_id(xid);
 	if(req == NULL)
 		return;
+	if(req->failed_list != NULL)
+		rb_dlinkDelete(&req->failed_node, req->failed_list);
 	rb_dlinkDelete(&req->node, &query_hash[req->hashv]);
 	rb_free(req);
 }
@@ -217,7 +218,7 @@ results_callback(const char *callid, const char *status, const char *aftype, con
 	nid = strtoul(callid, 0, 16);
 
 	req = get_request_from_id(nid);
-	if(req == NULL)
+	if(req == NULL || req->failed_list != NULL)
 		return;
 		
 	st = atoi(status);
@@ -329,7 +330,7 @@ parse_dns_reply(rb_helper * helper)
 	char *parv[MAXPARA + 1];
 	while((len = rb_helper_read(helper, dnsBuf, sizeof(dnsBuf))) > 0)
 	{
-		parc = rb_string_to_array(dnsBuf, parv, MAXPARA+1); 
+		parc = rb_string_to_array(dnsBuf, parv, MAXPARA);
 		
 		if(parc == 0)
 		{
@@ -366,7 +367,7 @@ submit_dns(char type, uint32_t nid, int aftype, const char *addr)
 {
 	if(dns_helper == NULL)
 	{
-		failed_resolver(nid);
+		failed_resolver(get_request_from_id(nid));
 		return;
 	}
 	rb_helper_write(dns_helper, "%c %x %d %s", type, nid, aftype, addr);
@@ -377,6 +378,8 @@ rehash_dns_vhost(void)
 {
 	const char *v6 = "0";
 	const char *v4 = "0";
+	if(dns_helper == NULL)
+		return;
 #ifdef RB_IPV6
 	if(!EmptyString(ServerInfo.vhost6_dns))
 		v6 = ServerInfo.vhost6_dns;
@@ -404,8 +407,14 @@ restart_resolver_cb(rb_helper * helper)
 	sendto_realops_flags(UMODE_ALL, L_ALL, "resolver - restart_resolver_cb called, resolver helper died?");
 	if(helper != NULL)
 	{
+		unsigned int i;
+		rb_dlink_node *ptr;
+
 		rb_helper_close(helper);
 		dns_helper = NULL;
+		for(i = 0; i < RB_DNS_HASH_SIZE; i++)
+			RB_DLINK_FOREACH(ptr, query_hash[i].head)
+				failed_resolver(ptr->data);
 	}
 	start_resolver();
 	rehash_dns_vhost();
@@ -420,5 +429,6 @@ restart_resolver(void)
 void
 rehash_resolver(void)
 {
-	rb_helper_write(dns_helper, "R");
+	if(dns_helper != NULL)
+		rb_helper_write(dns_helper, "R");
 }

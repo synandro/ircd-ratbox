@@ -32,6 +32,7 @@ struct _rb_helper
 	rb_fde_t *ofd;
 	pid_t pid;
 	int fork_count;
+	bool in_read_cb;
 	rb_helper_cb *read_cb;
 	rb_helper_cb *error_cb;
 };
@@ -130,6 +131,8 @@ rb_helper_start(const char *name, const char *fullpath, rb_helper_cb * read_cb,
 	snprintf(buf, sizeof(buf), "%s helper - write", name);
 	if(rb_pipe(&out_f[0], &out_f[1], buf) < 0)
 	{
+		rb_close(in_f[0]);
+		rb_close(in_f[1]);
 		rb_free(helper);
 		return NULL;
 	}
@@ -249,7 +252,14 @@ rb_helper_read_cb(rb_fde_t *F, void *data)
 	while((length = rb_read(helper->ifd, buf, sizeof(buf))) > 0)
 	{
 		rb_linebuf_parse(helper->recvq, buf, (size_t)length, 0);
+		helper->in_read_cb = true;
 		helper->read_cb(helper);
+		helper->in_read_cb = false;
+		if(helper->ifd == NULL)
+		{
+			rb_free(helper);
+			return;
+		}
 	}
 	if(length == 0 || (length < 0 && !rb_ignore_errno(errno)))
 	{
@@ -277,12 +287,20 @@ rb_helper_close(rb_helper *helper)
 	kill(helper->pid, SIGKILL);
 	rb_close(helper->ifd);
 	rb_close(helper->ofd);
-	rb_free(helper);
+	rb_linebuf_donebuf(helper->recvq);
+	rb_linebuf_donebuf(helper->sendq);
+	rb_linebuf_bufhead_free(helper->recvq);
+	rb_linebuf_bufhead_free(helper->sendq);
+	helper->ifd = NULL;
+	if(!helper->in_read_cb)
+		rb_free(helper);
 }
 
 ssize_t
 rb_helper_read(rb_helper *helper, void *buf, size_t bufsize)
 {
+	if(helper->ifd == NULL)
+		return 0;
 	return rb_linebuf_get(helper->recvq, buf, bufsize, LINEBUF_COMPLETE, LINEBUF_PARSED);
 }
 

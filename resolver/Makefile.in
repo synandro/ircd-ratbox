@@ -566,6 +566,7 @@ distdir: $(DISTFILES)
 	  fi; \
 	done
 check-am: all-am
+	$(MAKE) $(AM_MAKEFLAGS) check-local
 check: check-am
 all-am: Makefile $(PROGRAMS)
 installdirs:
@@ -594,6 +595,7 @@ install-strip:
 mostlyclean-generic:
 
 clean-generic:
+	-test -z "$(CLEANFILES)" || rm -f $(CLEANFILES)
 
 distclean-generic:
 	-test -z "$(CONFIG_CLEAN_FILES)" || rm -f $(CONFIG_CLEAN_FILES)
@@ -675,7 +677,7 @@ uninstall-am: uninstall-libexecPROGRAMS
 
 .MAKE: install-am install-strip
 
-.PHONY: CTAGS GTAGS TAGS all all-am check check-am clean clean-generic \
+.PHONY: check-local CTAGS GTAGS TAGS all all-am check check-am clean clean-generic \
 	clean-libexecPROGRAMS clean-libtool cscopelist-am ctags \
 	ctags-am distclean distclean-compile distclean-generic \
 	distclean-libtool distclean-tags distdir dvi dvi-am html \
@@ -689,6 +691,19 @@ uninstall-am: uninstall-libexecPROGRAMS
 	mostlyclean-compile mostlyclean-generic mostlyclean-libtool \
 	pdf pdf-am ps ps-am tags tags-am uninstall uninstall-am \
 	uninstall-libexecPROGRAMS
+
+EXTRA_DIST = tests/transport.c tests/helper.py
+CLEANFILES = test-resolver$(EXEEXT)
+
+test-transport.$(OBJEXT): $(srcdir)/tests/transport.c $(srcdir)/res.c $(srcdir)/res.h $(srcdir)/reslib.h \
+		$(top_builddir)/include/setup.h $(top_builddir)/libratbox/include/librb-config.h
+	$(COMPILE) -c $(srcdir)/tests/transport.c -o $@
+
+test-resolver$(EXEEXT): resolver.$(OBJEXT) reslib.$(OBJEXT) test-transport.$(OBJEXT) $(resolver_LDADD)
+	$(LINK) resolver.$(OBJEXT) reslib.$(OBJEXT) test-transport.$(OBJEXT) $(resolver_LDADD) $(LIBS)
+
+check-local: test-resolver$(EXEEXT)
+	python3 $(srcdir)/tests/helper.py ./test-resolver$(EXEEXT)
 
 .PRECIOUS: Makefile
 

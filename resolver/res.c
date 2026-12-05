@@ -65,7 +65,7 @@ struct reslist
 	int sent;		/* number of requests sent */
 	time_t ttl;
 	char type;
-	char queryname[128];	/* name currently being queried */
+	char queryname[RESOLVER_HOSTLEN + 1];	/* name currently being queried */
 	char retries;		/* retry counter */
 	char sends;		/* number of sends (>1 means resent) */
 	time_t sentat;
@@ -81,12 +81,12 @@ static rb_dlink_list request_list = { NULL, NULL, 0 };
 
 static void rem_request(struct reslist *request);
 static struct reslist *make_request(struct DNSQuery *query);
-static void do_query_name(struct DNSQuery *query, const char *name, struct reslist *request, int);
+static void do_query_name(struct DNSQuery *query, const char *name,
+			  const struct rb_sockaddr_storage *expected, int type);
 static void do_query_number(struct DNSQuery *query, const struct rb_sockaddr_storage *,
 			    struct reslist *request);
 static void query_name(struct reslist *request);
 static int send_res_msg(void *buf, int len, struct reslist *request);
-static void resend_query(struct reslist *request);
 static int check_question(struct reslist *request, HEADER * header, char *buf, char *eob);
 static int proc_answer(struct reslist *request, HEADER * header, char *, char *);
 static struct reslist *find_id(uint16_t id);
@@ -185,7 +185,7 @@ timeout_query_list(time_t now)
 			{
 				request->sentat = now;
 				request->timeout += request->timeout;
-				resend_query(request);
+				query_name(request);
 			}
 		}
 
@@ -412,22 +412,24 @@ send_res_msg(void *msg, int len, struct reslist *request)
 			F = request->ipv4_F;
 		}
 #ifdef RB_IPV6
-		else
+		else if(GET_SS_FAMILY(&irc_nsaddr_list[i]) == AF_INET6)
 		{
-			if(GET_SS_FAMILY(&irc_nsaddr_list[i]) == AF_INET6)
+			if(request->ipv6_F == NULL)
 			{
 				request->ipv6_F = random_socket(AF_INET6);
 			}
 			F = request->ipv6_F;
 		}
 #endif
+		else
+			continue;
 		if(F == NULL)
 			continue;
 		if(sendto(rb_get_fd(F), msg, len, 0,
 			  (struct sockaddr *)&(irc_nsaddr_list[i]),
 			  GET_SS_LEN(&irc_nsaddr_list[i])) == len)
 			++sent;
-		rb_setselect(F, RB_SELECT_READ, res_readreply, NULL);
+		rb_setselect(F, RB_SELECT_READ, res_readreply, request);
 	}
 
 	return (sent);
@@ -508,20 +510,22 @@ gethost_byaddr(const struct rb_sockaddr_storage *addr, struct DNSQuery *query)
  * do_query_name - nameserver lookup name
  */
 static void
-do_query_name(struct DNSQuery *query, const char *name, struct reslist *request, int type)
+do_query_name(struct DNSQuery *query, const char *name, const struct rb_sockaddr_storage *expected, int type)
 {
-	char host_name[RESOLVER_HOSTLEN + 1];
+	struct reslist *request;
 
-	rb_strlcpy(host_name, name, sizeof(host_name));
-//	add_local_domain(host_name, RESOLVER_HOSTLEN);
-
-	if(request == NULL)
+	if(strlen(name) > RESOLVER_HOSTLEN)
 	{
-		request = make_request(query);
-		request->name = rb_strdup(host_name);
+		(*query->callback)(query->ptr, NULL);
+		return;
 	}
 
-	rb_strlcpy(request->queryname, host_name, sizeof(request->queryname));
+	request = make_request(query);
+	request->name = rb_strdup(name);
+	if(expected != NULL)
+		memcpy(&request->addr, expected, sizeof(request->addr));
+
+	rb_strlcpy(request->queryname, name, sizeof(request->queryname));
 	request->type = type;
 	query_name(request);
 }
@@ -589,47 +593,35 @@ static void
 query_name(struct reslist *request)
 {
 	char buf[MAXPACKET];
-	int request_len = 0;
+	HEADER *header = (HEADER *)buf;
+	int request_len;
 
 	memset(buf, 0, sizeof(buf));
 
-	if((request_len =
-	    irc_res_mkquery(request->queryname, C_IN, request->type, buf, sizeof(buf))) > 0)
+	request_len = irc_res_mkquery(request->queryname, C_IN, request->type, buf, sizeof(buf));
+	if(request_len <= 0 ||
+	   irc_dn_expand((unsigned char *)buf, (unsigned char *)buf + request_len,
+			 (unsigned char *)buf + HFIXEDSZ, request->queryname,
+			 sizeof(request->queryname)) < 0)
 	{
-		HEADER *header = (HEADER *) buf;
-		/*
-		 * generate an unique id
-		 * NOTE: we don't have to worry about converting this to and from
-		 * network byte order, the nameserver does not interpret this value
-		 * and returns it unchanged
-		 */
-
-		header->id = generate_random_id();
-
-		request->id = header->id;
-		++request->sends;
-
-		request->sent += send_res_msg(buf, request_len, request);
+		(*request->query->callback)(request->query->ptr, NULL);
+		rem_request(request);
+		return;
 	}
-}
 
-static void
-resend_query(struct reslist *request)
-{
-	switch (request->type)
-	{
-	case T_PTR:
-		do_query_number(NULL, &request->addr, request);
-		break;
-	case T_A:
-#ifdef RB_IPV6
-	case T_AAAA:
-#endif
-		do_query_name(NULL, request->name, request, request->type);
-		break;
-	default:
-		break;
-	}
+	/*
+	 * generate an unique id
+	 * NOTE: we don't have to worry about converting this to and from
+	 * network byte order, the nameserver does not interpret this value
+	 * and returns it unchanged
+	 */
+
+	header->id = generate_random_id();
+
+	request->id = header->id;
+	++request->sends;
+
+	request->sent += send_res_msg(buf, request_len, request);
 }
 
 /*
@@ -640,12 +632,12 @@ resend_query(struct reslist *request)
 static int
 check_question(struct reslist *request, HEADER * header, char *buf, char *eob)
 {
-	char hostbuf[128];	/* working buffer */
+	char hostbuf[sizeof(request->queryname)];	/* working buffer */
 	unsigned char *current;	/* current position in buf */
 	int n;			/* temp count */
 
 	current = (unsigned char *)buf + sizeof(HEADER);
-	if(header->qdcount != 1)
+	if(!header->qr || header->opcode != QUERY || header->qdcount != 1)
 		return 0;
 	n = irc_dn_expand((unsigned char *)buf, (unsigned char *)eob, current, hostbuf,
 			  sizeof(hostbuf));
@@ -653,7 +645,10 @@ check_question(struct reslist *request, HEADER * header, char *buf, char *eob)
 		return 0;
 	if(strcasecmp(hostbuf, request->queryname))
 		return 0;
-	return 1;
+	current += n;
+	if(eob - (char *)current < QFIXEDSZ)
+		return 0;
+	return irc_ns_get16(current) == request->type && irc_ns_get16(current + TYPE_SIZE) == C_IN;
 }
 
 /*
@@ -664,6 +659,9 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 {
 	char hostbuf[RESOLVER_HOSTLEN + 100];	/* working buffer */
 	unsigned char *current;	/* current position in buf */
+	unsigned char *answers;
+	char owner[sizeof(hostbuf)];
+	unsigned int remaining, aliases = 0;
 	int query_class;	/* answer class */
 	int type;		/* answer type */
 	int n;			/* temp count */
@@ -679,15 +677,21 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 		if((n = irc_dn_skipname(current, (unsigned char *)eob)) < 0)
 			return 0;
 
-		current += (size_t)n + QFIXEDSZ;
+		current += n;
+		if(eob - (char *)current < QFIXEDSZ)
+			return 0;
+		current += QFIXEDSZ;
 	}
 
-	/*
-	 * process each answer sent to us blech.
-	 */
-	while(header->ancount > 0 && (char *)current < eob)
+	answers = current;
+	/* Each record needs at least a root label and its fixed fields. */
+	if(header->ancount > (size_t)(eob - (char *)current) / (1 + ANSWER_FIXED_SIZE))
+		return 0;
+	rb_strlcpy(owner, request->queryname, sizeof(owner));
+	remaining = header->ancount;
+	while(remaining > 0 && (char *)current < eob)
 	{
-		header->ancount--;
+		remaining--;
 
 		n = irc_dn_expand((unsigned char *)buf, (unsigned char *)eob, current, hostbuf,
 				  sizeof(hostbuf));
@@ -707,16 +711,9 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 			return (0);
 		}
 
-		hostbuf[RESOLVER_HOSTLEN] = '\0';
-
-		/* With Address arithmetic you have to be very anal
-		 * this code was not working on alpha due to that
-		 * (spotted by rodder/jailbird/dianora)
-		 */
-		current += (size_t)n;
-
-		if(!(((char *)current + ANSWER_FIXED_SIZE) < eob))
-			break;
+		current += n;
+		if((size_t)(eob - (char *)current) < ANSWER_FIXED_SIZE)
+			return 0;
 
 		type = irc_ns_get16(current);
 		current += TYPE_SIZE;
@@ -733,14 +730,32 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 		if(rd_length > (size_t)(eob - (char *)current))
 			return (0);
 
-		/*
-		 * Wait to set request->type until we verify this structure
-		 */
+		if(query_class != C_IN || strcasecmp(hostbuf, owner))
+		{
+			current += rd_length;
+			continue;
+		}
+
+		if(type == T_CNAME)
+		{
+			n = irc_dn_expand((unsigned char *)buf, (unsigned char *)eob, current,
+					  owner, sizeof(owner));
+			if(n <= 0 || n != rd_length || ++aliases >= header->ancount)
+				return 0;
+			/* The target's records may precede the alias. */
+			current = answers;
+			remaining = header->ancount;
+			continue;
+		}
+		if(type != request->type)
+		{
+			current += rd_length;
+			continue;
+		}
+
 		switch (type)
 		{
 		case T_A:
-			if(request->type != T_A)
-				return (0);
 
 			/*
 			 * check for invalid rd_length or too many addresses
@@ -748,51 +763,40 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 			if(rd_length != sizeof(struct in_addr))
 				return (0);
 			v4 = (struct sockaddr_in *)&request->addr;
+			if(v4->sin_family == AF_INET &&
+			   memcmp(&v4->sin_addr, current, sizeof(v4->sin_addr)) != 0)
+				break;
 			SET_SS_LEN(&request->addr, sizeof(struct sockaddr_in));
 			v4->sin_family = AF_INET;
 			memcpy(&v4->sin_addr, current, sizeof(struct in_addr));
 			return (1);
 #ifdef RB_IPV6
 		case T_AAAA:
-			if(request->type != T_AAAA)
-				return (0);
 			if(rd_length != sizeof(struct in6_addr))
 				return (0);
-			SET_SS_LEN(&request->addr, sizeof(struct sockaddr_in6));
 			v6 = (struct sockaddr_in6 *)&request->addr;
+			if(v6->sin6_family == AF_INET6 &&
+			   memcmp(&v6->sin6_addr, current, sizeof(v6->sin6_addr)) != 0)
+				break;
+			SET_SS_LEN(&request->addr, sizeof(struct sockaddr_in6));
 			v6->sin6_family = AF_INET6;
 			memcpy(&v6->sin6_addr, current, sizeof(struct in6_addr));
 			return (1);
 #endif
 		case T_PTR:
-			if(request->type != T_PTR)
-				return (0);
 			n = irc_dn_expand((unsigned char *)buf, (unsigned char *)eob, current,
 					  hostbuf, sizeof(hostbuf));
-			if(n < 0)
-				return (0);	/* broken message */
-			else if(n == 0)
-				return (0);	/* no more answers left */
+			if(n <= 0 || n != rd_length || !hostbuf[0] || strlen(hostbuf) > RESOLVER_HOSTLEN)
+				return 0;
 
 			rb_strlcpy(request->name, hostbuf, RESOLVER_HOSTLEN + 1);
 
 			return (1);
-		case T_CNAME:
-			/* real answer will follow */
-			current += rd_length;
-			break;
-
-		default:
-			/* XXX I'd rather just throw away the entire bogus thing
-			 * but its possible its just a broken nameserver with still
-			 * valid answers. But lets do some rudimentary logging for now...
-			 */
-//			ilog(L_MAIN, "irc_res.c bogus type %d", type);
-			break;
 		}
+		current += rd_length;
 	}
 
-	return (1);
+	return 0;
 }
 
 /*
@@ -805,7 +809,7 @@ res_read_single_reply(rb_fde_t *F, void *data)
 	char buf[sizeof(HEADER) + MAXPACKET];
 
 	HEADER *header;
-	struct reslist *request = NULL;
+	struct reslist *request = data;
 	struct DNSReply *reply = NULL;
 	int rc;
 	int answer_count;
@@ -835,7 +839,7 @@ res_read_single_reply(rb_fde_t *F, void *data)
 	 * response for an id which we have already received an answer for
 	 * just ignore this response.
 	 */
-	if(NULL == (request = find_id(header->id)))
+	if(request->id != header->id)
 		return 1;
 
 	/*
@@ -845,6 +849,14 @@ res_read_single_reply(rb_fde_t *F, void *data)
 		return 1;
 
 	if(!check_question(request, header, (char *)buf, ((char *)buf) + rc))
+		return 1;
+
+	/* A partial answer cannot complete this lookup. */
+	if(header->tc)
+		return 1;
+
+	/* Another configured nameserver may still succeed. */
+	if(header->rcode == SERVFAIL)
 		return 1;
 
 	if((header->rcode != NO_ERRORS) || (header->ancount == 0))
@@ -885,10 +897,10 @@ res_read_single_reply(rb_fde_t *F, void *data)
 			 */
 #ifdef RB_IPV6
 			if(GET_SS_FAMILY(&request->addr) == AF_INET6)
-				gethost_byname_type(request->name, request->query, T_AAAA);
+				do_query_name(request->query, request->name, &request->addr, T_AAAA);
 			else
 #endif
-				gethost_byname_type(request->name, request->query, T_A);
+				do_query_name(request->query, request->name, &request->addr, T_A);
 			rem_request(request);
 		}
 		else
@@ -918,7 +930,7 @@ res_readreply(rb_fde_t *F, void *data)
 	while((rc = res_read_single_reply(F, data)) > 0)
 		;;
 	if(rc != -1)
-		rb_setselect(F, RB_SELECT_READ, res_readreply, NULL);
+		rb_setselect(F, RB_SELECT_READ, res_readreply, data);
 }
 
 static struct DNSReply *
