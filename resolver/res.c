@@ -657,6 +657,9 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 {
 	char hostbuf[RESOLVER_HOSTLEN + 100];	/* working buffer */
 	unsigned char *current;	/* current position in buf */
+	unsigned char *answers;
+	char owner[sizeof(hostbuf)];
+	unsigned int remaining, aliases = 0;
 	int query_class;	/* answer class */
 	int type;		/* answer type */
 	int n;			/* temp count */
@@ -678,12 +681,15 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 		current += QFIXEDSZ;
 	}
 
-	/*
-	 * process each answer sent to us blech.
-	 */
-	while(header->ancount > 0 && (char *)current < eob)
+	answers = current;
+	/* Each record needs at least a root label and its fixed fields. */
+	if(header->ancount > (size_t)(eob - (char *)current) / (1 + ANSWER_FIXED_SIZE))
+		return 0;
+	rb_strlcpy(owner, request->queryname, sizeof(owner));
+	remaining = header->ancount;
+	while(remaining > 0 && (char *)current < eob)
 	{
-		header->ancount--;
+		remaining--;
 
 		n = irc_dn_expand((unsigned char *)buf, (unsigned char *)eob, current, hostbuf,
 				  sizeof(hostbuf));
@@ -722,7 +728,24 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 		if(rd_length > (size_t)(eob - (char *)current))
 			return (0);
 
-		if(query_class != C_IN || type != request->type)
+		if(query_class != C_IN || strcasecmp(hostbuf, owner))
+		{
+			current += rd_length;
+			continue;
+		}
+
+		if(type == T_CNAME)
+		{
+			n = irc_dn_expand((unsigned char *)buf, (unsigned char *)eob, current,
+					  owner, sizeof(owner));
+			if(n <= 0 || n != rd_length || ++aliases >= header->ancount)
+				return 0;
+			/* The target's records may precede the alias. */
+			current = answers;
+			remaining = header->ancount;
+			continue;
+		}
+		if(type != request->type)
 		{
 			current += rd_length;
 			continue;
