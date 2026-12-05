@@ -285,6 +285,10 @@ rb_helper_close(rb_helper *helper)
 	kill(helper->pid, SIGKILL);
 	rb_close(helper->ifd);
 	rb_close(helper->ofd);
+	rb_linebuf_donebuf(helper->recvq);
+	rb_linebuf_donebuf(helper->sendq);
+	rb_linebuf_bufhead_free(helper->recvq);
+	rb_linebuf_bufhead_free(helper->sendq);
 	helper->ifd = NULL;
 	if(!helper->in_read_cb)
 		rb_free(helper);
