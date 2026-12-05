@@ -377,6 +377,8 @@ rehash_dns_vhost(void)
 {
 	const char *v6 = "0";
 	const char *v4 = "0";
+	if(dns_helper == NULL)
+		return;
 #ifdef RB_IPV6
 	if(!EmptyString(ServerInfo.vhost6_dns))
 		v6 = ServerInfo.vhost6_dns;
@@ -420,5 +422,6 @@ restart_resolver(void)
 void
 rehash_resolver(void)
 {
-	rb_helper_write(dns_helper, "R");
+	if(dns_helper != NULL)
+		rb_helper_write(dns_helper, "R");
 }
