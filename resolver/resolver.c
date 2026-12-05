@@ -32,8 +32,9 @@ static int do_rehash;
 static rb_helper *res_helper;
 
 static char readBuf[READBUF_SIZE];
-static void resolve_ip(char **parv);
-static void resolve_host(char **parv);
+struct dns_request;
+static void resolve_ip(struct dns_request *req, const char *iptype, const char *rec);
+static void resolve_host(struct dns_request *req, const char *iptype, const char *rec);
 static void report_nameservers(void);
 
 #ifdef RB_IPV6
@@ -268,21 +269,31 @@ parse_request(rb_helper *helper)
 	while((len = rb_helper_read(helper, readBuf, sizeof(readBuf))) > 0)
 	{
 		parc = rb_string_to_array(readBuf, parv, MAXPARA);
+		if(parc == 0)
+			continue;
 		switch (*parv[0])
 		{
 		case 'I':
-			if(parc != 4)
-				abort();
-			resolve_ip(parv);
-			break;
 		case 'H':
+			if(parc < 2 || !*parv[1] || strlen(parv[1]) >= REQIDLEN)
+				break;
 			if(parc != 4)
-				abort();
-			resolve_host(parv);
+				rb_helper_write(helper, "R %s 0 0 FAILED", parv[1]);
+			else
+			{
+				struct dns_request *req = rb_malloc(sizeof(*req));
+				rb_strlcpy(req->reqid, parv[1], sizeof(req->reqid));
+				req->query.ptr = req;
+				req->query.callback = send_answer;
+				if(*parv[0] == 'I')
+					resolve_ip(req, parv[2], parv[3]);
+				else
+					resolve_host(req, parv[2], parv[3]);
+			}
 			break;
 		case 'B':
 			if(parc != 4)
-				abort();
+				break;
 			set_bind(parv);
 			break;
 		case 'R':
@@ -297,71 +308,53 @@ parse_request(rb_helper *helper)
 
 
 static void
-resolve_host(char **parv)
+resolve_host(struct dns_request *req, const char *iptype, const char *rec)
 {
-	struct dns_request *req;
-	char *requestid = parv[1];
-	char *iptype = parv[2];
-	char *rec = parv[3];
 	int flags;
-
-	req = rb_malloc(sizeof(struct dns_request));
-	strcpy(req->reqid, requestid);
 
 	req->revfwd = REQFWD;
 	req->reqtype = FWDHOST;
 
-	switch (*iptype)
-	{
-	case '6':
-		flags = T_AAAA;
-		break;
-	default:
+	if(!strcmp(iptype, "4"))
 		flags = T_A;
-		break;
+#ifdef RB_IPV6
+	else if(!strcmp(iptype, "6"))
+		flags = T_AAAA;
+#endif
+	else
+	{
+		send_answer(req, NULL);
+		return;
 	}
 
-	req->query.ptr = req;
-	req->query.callback = send_answer;
 	gethost_byname_type(rec, &req->query, flags);
 }
 
 static void
-resolve_ip(char **parv)
+resolve_ip(struct dns_request *req, const char *iptype, const char *rec)
 {
-	char *requestid = parv[1];
-	char *iptype = parv[2];
-	char *rec = parv[3];
 	int aftype;
-	struct dns_request *req;
-	if(strlen(requestid) >= REQIDLEN)
-		exit(3);
 
-	req = rb_malloc(sizeof(struct dns_request));
 	req->revfwd = REQREV;
-	strcpy(req->reqid, requestid);
-
 	if(!rb_inet_pton_sock(rec, (struct sockaddr *)&req->addr))
-		exit(6);
+	{
+		send_answer(req, NULL);
+		return;
+	}
 
 	aftype = GET_SS_FAMILY(&req->addr);
-	switch (*iptype)
-	{
-	case '4':
+	if(!strcmp(iptype, "4") && aftype == AF_INET)
 		req->reqtype = REVIPV4;
-		if(aftype != AF_INET)
-			exit(6);
-		break;
-	case '6':
+#ifdef RB_IPV6
+	else if(!strcmp(iptype, "6") && aftype == AF_INET6)
 		req->reqtype = REVIPV6;
-		if(aftype != AF_INET6)
-			exit(6);
-		break;
-	default:
-		exit(7);
+#endif
+	else
+	{
+		send_answer(req, NULL);
+		return;
 	}
-	req->query.ptr = req;
-	req->query.callback = send_answer;
+
 	gethost_byaddr(&req->addr, &req->query);
 }
 
