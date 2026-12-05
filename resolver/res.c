@@ -855,6 +855,10 @@ res_read_single_reply(rb_fde_t *F, void *data)
 	if(header->tc)
 		return 1;
 
+	/* Another configured nameserver may still succeed. */
+	if(header->rcode == SERVFAIL)
+		return 1;
+
 	if((header->rcode != NO_ERRORS) || (header->ancount == 0))
 	{
 		/*
