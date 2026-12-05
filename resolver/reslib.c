@@ -325,11 +325,11 @@ irc_ns_name_unpack(const unsigned char *msg, const unsigned char *eom,
 		case 0:
 		case NS_TYPE_ELT:
 			/* Limit checks. */
-			if ((l = labellen(srcp - 1)) < 0) {
+			if (srcp == eom || (l = labellen(srcp - 1)) < 0) {
 				errno = EMSGSIZE;
 				return(-1);
 			}
-			if (dstp + l + 1 >= dstlim || srcp + l >= eom) {
+			if (dstlim - dstp <= l + 1 || eom - srcp <= l) {
 				errno = EMSGSIZE;
 				return (-1);
 			}
@@ -347,11 +347,12 @@ irc_ns_name_unpack(const unsigned char *msg, const unsigned char *eom,
 			}
 			if (len < 0)
 				len = srcp - src + 1;
-			srcp = msg + (((n & 0x3f) << 8) | (*srcp & 0xff));
-			if (srcp < msg || srcp >= eom) {  /* Out of range. */
+			int offset = ((n & 0x3f) << 8) | *srcp;
+			if (offset >= eom - msg) {  /* Out of range. */
 				errno = EMSGSIZE;
 				return (-1);
 			}
+			srcp = msg + offset;
 			checked += 2;
 			/*
 			 * Check for loops in the compressed name;
@@ -517,42 +518,31 @@ irc_ns_name_skip(const unsigned char **ptrptr, const unsigned char *eom)
 
   cp = *ptrptr;
 
-  while (cp < eom && (n = *cp++) != 0)
-  {
-    /* Check for indirection. */
-    switch (n & NS_CMPRSFLGS)
-    {
-      case 0: /* normal case, n == len */
-	cp += n;
-	continue;
-      case NS_TYPE_ELT: /* EDNS0 extended label */
-	if ((l = labellen(cp - 1)) < 0)
-	{
-	  errno = EMSGSIZE; /* XXX */
-	  return(-1);
-	}
-
-	cp += l;
-	continue;
-      case NS_CMPRSFLGS: /* indirection */
-	cp++;
-	break;
-      default: /* illegal type */
-	errno = EMSGSIZE;
-	return(-1);
+  for (;;) {
+    if (cp >= eom)
+      goto truncated;
+    n = *cp++;
+    if (n == 0)
+      break;
+    if ((n & NS_CMPRSFLGS) == NS_CMPRSFLGS) {
+      if (cp == eom)
+        goto truncated;
+      cp++;
+      break;
     }
-
-    break;
-  }
-
-  if (cp > eom)
-  {
-    errno = EMSGSIZE;
-    return (-1);
+    if ((n & NS_CMPRSFLGS) != 0 && (n & NS_CMPRSFLGS) != NS_TYPE_ELT)
+      goto truncated;
+    if (cp == eom || (l = labellen(cp - 1)) < 0 || l >= eom - cp)
+      goto truncated;
+    cp += l;
   }
 
   *ptrptr = cp;
   return(0);
+
+truncated:
+  errno = EMSGSIZE;
+  return(-1);
 }
 
 unsigned int
