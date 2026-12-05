@@ -81,7 +81,8 @@ static rb_dlink_list request_list = { NULL, NULL, 0 };
 
 static void rem_request(struct reslist *request);
 static struct reslist *make_request(struct DNSQuery *query);
-static void do_query_name(struct DNSQuery *query, const char *name, struct reslist *request, int);
+static void do_query_name(struct DNSQuery *query, const char *name,
+			  const struct rb_sockaddr_storage *expected, int type);
 static void do_query_number(struct DNSQuery *query, const struct rb_sockaddr_storage *,
 			    struct reslist *request);
 static void query_name(struct reslist *request);
@@ -509,19 +510,20 @@ gethost_byaddr(const struct rb_sockaddr_storage *addr, struct DNSQuery *query)
  * do_query_name - nameserver lookup name
  */
 static void
-do_query_name(struct DNSQuery *query, const char *name, struct reslist *request, int type)
+do_query_name(struct DNSQuery *query, const char *name, const struct rb_sockaddr_storage *expected, int type)
 {
+	struct reslist *request;
+
 	if(strlen(name) > RESOLVER_HOSTLEN)
 	{
 		(*query->callback)(query->ptr, NULL);
 		return;
 	}
 
-	if(request == NULL)
-	{
-		request = make_request(query);
-		request->name = rb_strdup(name);
-	}
+	request = make_request(query);
+	request->name = rb_strdup(name);
+	if(expected != NULL)
+		memcpy(&request->addr, expected, sizeof(request->addr));
 
 	rb_strlcpy(request->queryname, name, sizeof(request->queryname));
 	request->type = type;
@@ -761,6 +763,9 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 			if(rd_length != sizeof(struct in_addr))
 				return (0);
 			v4 = (struct sockaddr_in *)&request->addr;
+			if(v4->sin_family == AF_INET &&
+			   memcmp(&v4->sin_addr, current, sizeof(v4->sin_addr)) != 0)
+				break;
 			SET_SS_LEN(&request->addr, sizeof(struct sockaddr_in));
 			v4->sin_family = AF_INET;
 			memcpy(&v4->sin_addr, current, sizeof(struct in_addr));
@@ -769,8 +774,11 @@ proc_answer(struct reslist *request, HEADER * header, char *buf, char *eob)
 		case T_AAAA:
 			if(rd_length != sizeof(struct in6_addr))
 				return (0);
-			SET_SS_LEN(&request->addr, sizeof(struct sockaddr_in6));
 			v6 = (struct sockaddr_in6 *)&request->addr;
+			if(v6->sin6_family == AF_INET6 &&
+			   memcmp(&v6->sin6_addr, current, sizeof(v6->sin6_addr)) != 0)
+				break;
+			SET_SS_LEN(&request->addr, sizeof(struct sockaddr_in6));
 			v6->sin6_family = AF_INET6;
 			memcpy(&v6->sin6_addr, current, sizeof(struct in6_addr));
 			return (1);
@@ -881,10 +889,10 @@ res_read_single_reply(rb_fde_t *F, void *data)
 			 */
 #ifdef RB_IPV6
 			if(GET_SS_FAMILY(&request->addr) == AF_INET6)
-				gethost_byname_type(request->name, request->query, T_AAAA);
+				do_query_name(request->query, request->name, &request->addr, T_AAAA);
 			else
 #endif
-				gethost_byname_type(request->name, request->query, T_A);
+				do_query_name(request->query, request->name, &request->addr, T_A);
 			rem_request(request);
 		}
 		else
