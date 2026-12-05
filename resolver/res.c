@@ -65,7 +65,7 @@ struct reslist
 	int sent;		/* number of requests sent */
 	time_t ttl;
 	char type;
-	char queryname[128];	/* name currently being queried */
+	char queryname[RESOLVER_HOSTLEN + 1];	/* name currently being queried */
 	char retries;		/* retry counter */
 	char sends;		/* number of sends (>1 means resent) */
 	time_t sentat;
@@ -86,7 +86,6 @@ static void do_query_number(struct DNSQuery *query, const struct rb_sockaddr_sto
 			    struct reslist *request);
 static void query_name(struct reslist *request);
 static int send_res_msg(void *buf, int len, struct reslist *request);
-static void resend_query(struct reslist *request);
 static int check_question(struct reslist *request, HEADER * header, char *buf, char *eob);
 static int proc_answer(struct reslist *request, HEADER * header, char *, char *);
 static struct reslist *find_id(uint16_t id);
@@ -185,7 +184,7 @@ timeout_query_list(time_t now)
 			{
 				request->sentat = now;
 				request->timeout += request->timeout;
-				resend_query(request);
+				query_name(request);
 			}
 		}
 
@@ -512,18 +511,19 @@ gethost_byaddr(const struct rb_sockaddr_storage *addr, struct DNSQuery *query)
 static void
 do_query_name(struct DNSQuery *query, const char *name, struct reslist *request, int type)
 {
-	char host_name[RESOLVER_HOSTLEN + 1];
-
-	rb_strlcpy(host_name, name, sizeof(host_name));
-//	add_local_domain(host_name, RESOLVER_HOSTLEN);
+	if(strlen(name) > RESOLVER_HOSTLEN)
+	{
+		(*query->callback)(query->ptr, NULL);
+		return;
+	}
 
 	if(request == NULL)
 	{
 		request = make_request(query);
-		request->name = rb_strdup(host_name);
+		request->name = rb_strdup(name);
 	}
 
-	rb_strlcpy(request->queryname, host_name, sizeof(request->queryname));
+	rb_strlcpy(request->queryname, name, sizeof(request->queryname));
 	request->type = type;
 	query_name(request);
 }
@@ -591,47 +591,35 @@ static void
 query_name(struct reslist *request)
 {
 	char buf[MAXPACKET];
-	int request_len = 0;
+	HEADER *header = (HEADER *)buf;
+	int request_len;
 
 	memset(buf, 0, sizeof(buf));
 
-	if((request_len =
-	    irc_res_mkquery(request->queryname, C_IN, request->type, buf, sizeof(buf))) > 0)
+	request_len = irc_res_mkquery(request->queryname, C_IN, request->type, buf, sizeof(buf));
+	if(request_len <= 0 ||
+	   irc_dn_expand((unsigned char *)buf, (unsigned char *)buf + request_len,
+			 (unsigned char *)buf + HFIXEDSZ, request->queryname,
+			 sizeof(request->queryname)) < 0)
 	{
-		HEADER *header = (HEADER *) buf;
-		/*
-		 * generate an unique id
-		 * NOTE: we don't have to worry about converting this to and from
-		 * network byte order, the nameserver does not interpret this value
-		 * and returns it unchanged
-		 */
-
-		header->id = generate_random_id();
-
-		request->id = header->id;
-		++request->sends;
-
-		request->sent += send_res_msg(buf, request_len, request);
+		(*request->query->callback)(request->query->ptr, NULL);
+		rem_request(request);
+		return;
 	}
-}
 
-static void
-resend_query(struct reslist *request)
-{
-	switch (request->type)
-	{
-	case T_PTR:
-		do_query_number(NULL, &request->addr, request);
-		break;
-	case T_A:
-#ifdef RB_IPV6
-	case T_AAAA:
-#endif
-		do_query_name(NULL, request->name, request, request->type);
-		break;
-	default:
-		break;
-	}
+	/*
+	 * generate an unique id
+	 * NOTE: we don't have to worry about converting this to and from
+	 * network byte order, the nameserver does not interpret this value
+	 * and returns it unchanged
+	 */
+
+	header->id = generate_random_id();
+
+	request->id = header->id;
+	++request->sends;
+
+	request->sent += send_res_msg(buf, request_len, request);
 }
 
 /*
@@ -642,7 +630,7 @@ resend_query(struct reslist *request)
 static int
 check_question(struct reslist *request, HEADER * header, char *buf, char *eob)
 {
-	char hostbuf[128];	/* working buffer */
+	char hostbuf[sizeof(request->queryname)];	/* working buffer */
 	unsigned char *current;	/* current position in buf */
 	int n;			/* temp count */
 
