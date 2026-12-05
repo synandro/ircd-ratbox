@@ -429,7 +429,7 @@ send_res_msg(void *msg, int len, struct reslist *request)
 			  (struct sockaddr *)&(irc_nsaddr_list[i]),
 			  GET_SS_LEN(&irc_nsaddr_list[i])) == len)
 			++sent;
-		rb_setselect(F, RB_SELECT_READ, res_readreply, NULL);
+		rb_setselect(F, RB_SELECT_READ, res_readreply, request);
 	}
 
 	return (sent);
@@ -807,7 +807,7 @@ res_read_single_reply(rb_fde_t *F, void *data)
 	char buf[sizeof(HEADER) + MAXPACKET];
 
 	HEADER *header;
-	struct reslist *request = NULL;
+	struct reslist *request = data;
 	struct DNSReply *reply = NULL;
 	int rc;
 	int answer_count;
@@ -837,7 +837,7 @@ res_read_single_reply(rb_fde_t *F, void *data)
 	 * response for an id which we have already received an answer for
 	 * just ignore this response.
 	 */
-	if(NULL == (request = find_id(header->id)))
+	if(request->id != header->id)
 		return 1;
 
 	/*
@@ -920,7 +920,7 @@ res_readreply(rb_fde_t *F, void *data)
 	while((rc = res_read_single_reply(F, data)) > 0)
 		;;
 	if(rc != -1)
-		rb_setselect(F, RB_SELECT_READ, res_readreply, NULL);
+		rb_setselect(F, RB_SELECT_READ, res_readreply, data);
 }
 
 static struct DNSReply *
